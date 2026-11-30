@@ -10,6 +10,7 @@ pub mod limits;
 pub mod mcp;
 pub mod metadata;
 pub mod migration;
+pub mod mysql;
 pub mod postgres;
 pub mod provision;
 pub mod routing;
@@ -24,7 +25,10 @@ pub use approval::{
 };
 pub use authorization::{AuthorizedCall, Authorizer};
 pub use config::Config;
-pub use connection_test::{ConnectionInfo, ConnectionTester, PostgresConnectionTester};
+pub use connection_test::{
+    ConnectionInfo, ConnectionTester, DriverConnectionTester, MysqlConnectionTester,
+    PostgresConnectionTester,
+};
 pub use credentials::{CredentialResolver, CredentialSink, EncryptedFileResolver};
 pub use error::Error;
 pub use executor::{
@@ -38,6 +42,7 @@ pub use migration::{
     guard_startup, journal_path, recover_legacy_migration, run_migration, FailPoint,
     MigrateOptions, MigrationJournal, MigrationReport, RecoveryOutcome,
 };
+pub use mysql::{MysqlExecutor, MysqlMetadata};
 pub use provision::{
     PostgresProvisioner, ProvisionLimits, ProvisionOutcome, ProvisionSpec, Provisioner,
     UnavailableProvisioner,

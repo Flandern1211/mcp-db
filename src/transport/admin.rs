@@ -524,6 +524,8 @@ async fn source_detail(
 struct CreateSourceBody {
     id: String,
     environment: String,
+    #[serde(default)]
+    driver: Option<String>,
 }
 
 async fn create_source(
@@ -538,10 +540,22 @@ async fn create_source(
         Ok(environment) => environment,
         Err(error) => return map_store_error(error),
     };
+    let driver = match body
+        .driver
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        None => crate::Driver::Postgres,
+        Some(value) => match crate::Driver::parse(value) {
+            Ok(driver) => driver,
+            Err(error) => return map_store_error(error),
+        },
+    };
     match store_call(&state, |store| {
         let source = store.create_source(&NewSource {
             id: body.id.trim().to_string(),
-            driver: crate::Driver::Postgres,
+            driver,
             environment,
             parent_source_id: None,
             created_token_id: None,
@@ -924,6 +938,8 @@ async fn delete_profile(
 #[derive(Deserialize)]
 struct TestConnectionBody {
     dsn: String,
+    #[serde(default)]
+    driver: Option<String>,
 }
 
 async fn test_connection(
@@ -938,7 +954,19 @@ async fn test_connection(
     if dsn.is_empty() {
         return error_response(StatusCode::BAD_REQUEST, "请输入数据库连接串");
     }
-    probe_connection(&state, dsn).await
+    let driver = match body
+        .driver
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        None => crate::Driver::Postgres,
+        Some(value) => match crate::Driver::parse(value) {
+            Ok(driver) => driver,
+            Err(error) => return map_store_error(error),
+        },
+    };
+    probe_connection(&state, driver, dsn).await
 }
 
 async fn test_profile(
@@ -949,12 +977,13 @@ async fn test_profile(
     let Some(_) = read_guard(&state, &headers) else {
         return error_response(StatusCode::UNAUTHORIZED, "请先登录管理台，再执行这个操作。");
     };
-    let credential_ref = match store_call(&state, |store| {
+    let (credential_ref, driver) = match store_call(&state, |store| {
         let profile = store.get_profile(profile_id)?;
         if profile.source_id != source_id {
             return Err(Error::NotFound(format!("profile {profile_id}")));
         }
-        Ok(profile.credential_ref)
+        let driver = store.get_source(&profile.source_id)?.driver;
+        Ok((profile.credential_ref, driver))
     }) {
         Ok(reference) => reference,
         Err(response) => return *response,
@@ -966,15 +995,15 @@ async fn test_profile(
         Ok(dsn) => dsn,
         Err(error) => return map_store_error(error),
     };
-    probe_connection(&state, &dsn).await
+    probe_connection(&state, driver, &dsn).await
 }
 
-async fn probe_connection(state: &AdminState, dsn: &str) -> Response {
+async fn probe_connection(state: &AdminState, driver: crate::Driver, dsn: &str) -> Response {
     let Some(tester) = state.tester.as_ref() else {
         return error_response(StatusCode::BAD_REQUEST, "连接测试器未配置");
     };
     let started = std::time::Instant::now();
-    match tester.test(dsn).await {
+    match tester.test(driver, dsn).await {
         Ok(info) => json_response(
             StatusCode::OK,
             json!({

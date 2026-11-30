@@ -63,10 +63,32 @@
 
 本增量只新增 SQLite；MySQL/MariaDB、SQL Server 未实现。
 
+### 4.2 2026-11-30 MySQL/MariaDB 增量证据
+
+| 层级 | AC | 命令或步骤 | 环境 | 结果 | 未验证 |
+| --- | --- | --- | --- | --- | --- |
+| 真实 MySQL 边界 | AC2-02、AC2-08、AC2-11 | `MCPDB_TEST_TIMEOUT=1200 bash scripts/mysqltest.sh`：脚本启动一次性 MySQL，创建 `mcpdb_rw`（库内全权限）与 `mcpdb_ro`（仅 SELECT）账号、2 行只读夹具，再运行 `tests/mysql_driver.rs` | Docker Desktop；`mysql:8.4`（服务端 8.4.13）临时容器 + 私有 Docker 网络；`rust:1.89-slim-bookworm`；运行结束删除容器与网络 | 4 passed, 0 failed, 0 ignored（1.16s） | SQL Server |
+| MariaDB 兼容性 | AC2-02、AC2-08、AC2-11 | `MCPDB_MYSQLTEST_IMAGE=mariadb:11.4 MCPDB_TEST_TIMEOUT=1200 bash scripts/mysqltest.sh` | 本机无 `mariadb` 镜像；Docker Hub `registry-1.docker.io:443` 连接超时，镜像拉取失败 | 未运行（环境阻塞） | MariaDB 真实实例 |
+| query profile 只读边界 | AC2-02、AC2-11 | 同一测试：用读写账号作为 query profile，先正常 SELECT 2 行；再直接执行 INSERT/UPDATE/DELETE/DROP/ALTER/CREATE，全部返回 `InvalidInput`；每次后比对夹具行与探针表列数不变；随后 SELECT 恢复 | 同上 | 通过 | — |
+| 只读账号边界 | AC2-02、AC2-11 | 同一测试：`mcpdb_ro` 独立连接直接执行同一组六条语句，全部被服务端以 1044/1142/1143/1227/1290/1792 拒绝，夹具不变 | 同上 | 通过 | — |
+| 写入/元数据/explain/限制 | AC2-02、AC2-08 | 同一测试：mutate profile 执行 INSERT/UPDATE/DELETE，`rowCount` 均为 1；`list_tables` 返回 parent/child 且 kind=BASE TABLE；`describe_table` 返回 3 列、主键、索引与外键；`EXPLAIN FORMAT=JSON` 含 `query_block`；`max_rows=2` 时 `rowCount=3`、`returnedRows=2`、`truncated=true`；连接测试返回 `mcpdb_test`/`mcpdb_rw`/8.x | 同上 | 通过 | — |
+| 语句超时 | AC2-08 | 同一测试：100ms 超时的 `SELECT SLEEP(2)` 返回 `ResourceLimit`，随后同一 profile 查询成功 | 同上 | 通过 | — |
+| 方言策略 | AC2-15 | `cargo test --locked --test sql_policy`：MySQL 方言拒绝 `CREATE/DROP DATABASE`、`CREATE/DROP SCHEMA`、`USE`、`SET`、`CALL`、`GRANT/REVOKE`、`CREATE/ALTER USER`、触发器/存储过程/事件、`LOAD DATA`、`RENAME TABLE`、`INTO OUTFILE/DUMPFILE`、`FOR UPDATE`、`LOCK IN SHARE MODE` 与多语句；query/mutate/DDL 分类保持分离；explain 生成 `EXPLAIN FORMAT=JSON` | Docker `rust:1.89-slim-bookworm` | 11 passed, 0 failed | — |
+| 状态迁移 | AC2-11、AC2-22 | `cargo test --locked --lib state::store::migration_tests`：v6 状态升级到 v7，旧行保留，`sources` 的 driver CHECK 接受 `mysql`，`PRAGMA foreign_key_check` 无违规；`tests/state.rs` 断言 v7 且 MySQL source 不接受 `create_database` grant | 临时状态库 | 通过 | — |
+| 全量回归 | 既有 AC | `MCPDB_STEP_TIMEOUT=1800s MCPDB_GROUP_TIMEOUT=3600s bash scripts/verify.sh fast` | Docker `rust:1.89-slim-bookworm` | fmt 通过；clippy 0 warnings；167 passed, 15 ignored, 0 failed（562s） | 15 个 ignored 为需显式 MySQL/PostgreSQL 夹具的真实集成用例 |
+
+MySQL 只读边界证据：query profile 每次新建连接后执行 `SET SESSION TRANSACTION READ ONLY`，读取 `@@session.transaction_read_only` 必须为 1（MariaDB 在 1193 时回退 `@@session.tx_read_only`）；随后在 `START TRANSACTION READ ONLY` 内对现有基表执行 `DELETE ... WHERE 0`、对默认数据库执行随机名 `CREATE TABLE` 探针，只有服务端返回只读/权限错误才放行；实际查询与 explain 也各自在显式只读事务内运行。真实集成测试同时用独立只读账号直接尝试同一组 DML/DDL，证明账号边界与夹具不变。MySQL 不提供 `create_database`，审批前与执行路径均明确失败；本增量不启用数据库 TLS。
+
 ## 5. 交付
 
-- 提交与 `TASK.md`：SQLite 增量 `6aa69f6`，合入 `bfc1b38`；T-11 保持进行中，未关闭项 2（MySQL/MariaDB、SQL Server）。独立复跑：`cargo test --locked` 123 passed/11 ignored，fmt/clippy 通过；`scripts/pgtest.sh` 9 passed 且临时库已删除。已接受风险：无。
+- 提交与 `TASK.md`：SQLite 增量 `6aa69f6`，合入 `bfc1b38`；MySQL/MariaDB 增量提交 `<本次提交>`，任务分支 `feat/zcode/t-11-additional-drivers`，未推送/未合并。T-11 保持进行中：SQL Server 未实现，MariaDB 尚未单独验证。
+- 独立复跑：`MCPDB_STEP_TIMEOUT=1800s MCPDB_GROUP_TIMEOUT=3600s bash scripts/verify.sh fast` → fmt 通过、clippy 0 warnings、167 passed / 15 ignored / 0 failed（562s）；`MCPDB_TEST_TIMEOUT=1200 bash scripts/mysqltest.sh` → 4 passed / 0 failed / 0 ignored。MariaDB 运行因 Docker Hub 镜像拉取超时未执行。
+- 外部写调用数：真实集成只写入一次性 Docker 容器内的测试库；未触碰用户本机 MySQL 84 服务或其他外部数据。已接受风险：无。
+- 用户验收：未执行。真实 MySQL 证据由实现者执行；按 AGENTS 9.12 需用户或独立会话复跑确认。
 
 | 类型 | 项目 | 原因 | 影响 | 开发可以做什么 | 阻塞后续 |
 | --- | --- | --- | --- | --- | --- |
-| 🔴 未测试 | MySQL/MariaDB、SQL Server 增量 | 本增量只实现 SQLite；两种驱动的连接、方言策略、只读负向矩阵和真实实例验证尚未开始 | 非 PostgreSQL 之外仅 SQLite 可用；其他驱动明确拒绝 | 按驱动逐个实现并跑真实边界矩阵；关闭条件：各自 DML/DDL 拒绝、夹具不变、查询恢复 | 否 |
+| 🔴 未测试 | SQL Server 增量 | 未实现；状态层与执行层明确拒绝 | 影响 T-11 的 SQL Server 范围；用户不能使用 SQL Server source；不处理则 T-11 无法覆盖原计划全部驱动 | 实现 SQL Server 连接、方言与只读负向矩阵；关闭条件：真实实例 DML/DDL 拒绝、夹具不变、查询恢复 | 否 |
+| 🔴 未测试 | MariaDB 真实实例 | 本机无镜像；`docker pull mariadb:11.4` 因 `registry-1.docker.io:443` 连接超时失败；MySQL 8.4 已 4 passed | 影响 MariaDB 兼容性声明；用户使用 MariaDB 时只有共用适配器推断；不处理则不能宣称 MariaDB 已验证 | 网络恢复后运行 `MCPDB_MYSQLTEST_IMAGE=mariadb:11.4 MCPDB_TEST_TIMEOUT=1200 bash scripts/mysqltest.sh`；关闭条件：4 passed | 否 |
+| 🔴 未验收 | MySQL 真实只读边界 | 由实现者执行，尚无第二方复跑 | 影响 AC2-02/AC2-08/AC2-11 的用户可见验收；不处理则任务最高保持待验收 | 由用户或未参与实现的会话复跑 `scripts/mysqltest.sh` 并确认 | 否 |
+| 🔴 未验收 | 管理页建源驱动选择 | Web 建源仍固定 PostgreSQL；CLI 与管理 API 已支持 `mysql` | 影响管理页直接创建 MySQL source 的体验；不处理则用户须先用 CLI 建源 | 增加驱动下拉并补前端回归；或明确接受 CLI 路径 | 否 |

@@ -5,10 +5,10 @@ use std::sync::{Arc, Mutex};
 
 use mcp_db::{
     check_health, ApprovalPolicy, AuditEvent, Config, Driver, DriverExecutors,
-    EncryptedFileResolver, Environment, MetadataProvider, NewGrant, NewProfile, NewRoute,
-    NewSource, PostgresExecutor, PostgresMetadata, ProfilePurpose, SqlExecutor, SqliteExecutor,
-    SqliteMetadata, Store, Tool, UnavailableExecutor, UnavailableMetadata, ADMIN_LOGIN_TTL_MS,
-    DEFAULT_ADDR, HEALTHCHECK_ADDR,
+    EncryptedFileResolver, Environment, MetadataProvider, MysqlExecutor, MysqlMetadata, NewGrant,
+    NewProfile, NewRoute, NewSource, PostgresExecutor, PostgresMetadata, ProfilePurpose,
+    SqlExecutor, SqliteExecutor, SqliteMetadata, Store, Tool, UnavailableExecutor,
+    UnavailableMetadata, ADMIN_LOGIN_TTL_MS, DEFAULT_ADDR, HEALTHCHECK_ADDR,
 };
 
 fn main() -> ExitCode {
@@ -90,7 +90,13 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
                         SqliteMetadata::with_connections(resolver.clone(), connections.clone()),
                     );
                     let sqlite_executor: Arc<dyn SqlExecutor> = Arc::new(
-                        SqliteExecutor::with_connections(resolver.clone(), connections),
+                        SqliteExecutor::with_connections(resolver.clone(), connections.clone()),
+                    );
+                    let mysql_metadata: Arc<dyn MetadataProvider> = Arc::new(
+                        MysqlMetadata::with_connections(resolver.clone(), connections.clone()),
+                    );
+                    let mysql_executor: Arc<dyn SqlExecutor> = Arc::new(
+                        MysqlExecutor::with_connections(resolver.clone(), connections),
                     );
                     let routers = Arc::new(DriverExecutors::new(
                         store.clone(),
@@ -98,6 +104,8 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
                         postgres_metadata,
                         sqlite_executor,
                         sqlite_metadata,
+                        mysql_executor,
+                        mysql_metadata,
                     ));
                     metadata = routers.clone();
                     executor = routers;

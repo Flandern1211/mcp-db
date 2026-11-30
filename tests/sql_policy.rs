@@ -1,4 +1,4 @@
-use mcp_db::{validate, validate_for_tool, Error, SqlClass, Tool};
+use mcp_db::{validate, validate_for_driver, validate_for_tool, Driver, Error, SqlClass, Tool};
 
 #[test]
 fn read_queries_are_classified_as_query() {
@@ -115,4 +115,88 @@ fn explain_sql_is_generated_from_the_validated_statement() {
         validated.explain_sql(),
         "EXPLAIN (FORMAT JSON) SELECT * FROM users"
     );
+}
+
+#[test]
+fn mysql_statements_keep_the_shared_tool_boundaries() {
+    for sql in [
+        "SELECT * FROM users",
+        "WITH recent AS (SELECT * FROM users) SELECT * FROM recent",
+        "INSERT INTO users (id) VALUES (1)",
+        "UPDATE users SET name = 'x' WHERE id = 1",
+        "DELETE FROM users WHERE id = 1",
+        "CREATE TABLE logs (id bigint)",
+        "CREATE INDEX users_name ON users (name)",
+        "ALTER TABLE users ADD COLUMN active boolean",
+        "DROP TABLE users",
+        "TRUNCATE TABLE users",
+    ] {
+        let validated = validate_for_driver(sql, Driver::Mysql).expect(sql);
+        assert!(
+            matches!(
+                validated.class,
+                SqlClass::Query | SqlClass::Mutate | SqlClass::Ddl
+            ),
+            "{sql}"
+        );
+    }
+    assert!(
+        validate_for_driver("UPDATE users SET name = 'x'", Driver::Mysql)
+            .unwrap()
+            .high_risk
+    );
+    assert!(
+        validate_for_driver("TRUNCATE TABLE users", Driver::Mysql)
+            .unwrap()
+            .high_risk
+    );
+}
+
+#[test]
+fn mysql_global_and_indirect_statements_are_rejected() {
+    for sql in [
+        "CREATE DATABASE app",
+        "DROP DATABASE app",
+        "CREATE SCHEMA private",
+        "DROP SCHEMA private",
+        "USE app",
+        "SET autocommit = 1",
+        "CALL do_something()",
+        "GRANT SELECT ON app.users TO reader",
+        "REVOKE SELECT ON app.users FROM reader",
+        "CREATE USER reader IDENTIFIED BY 'x'",
+        "ALTER USER reader IDENTIFIED BY 'x'",
+        "CREATE TRIGGER trg BEFORE INSERT ON users FOR EACH ROW SET @x = 1",
+        "CREATE PROCEDURE p() SELECT 1",
+        "CREATE EVENT e ON SCHEDULE EVERY 1 DAY DO SELECT 1",
+        "LOAD DATA INFILE '/tmp/x' INTO TABLE users",
+        "RENAME TABLE users TO old_users",
+        "SELECT * FROM users INTO OUTFILE '/tmp/users'",
+        "SELECT * FROM users FOR UPDATE",
+        "SELECT * FROM users LOCK IN SHARE MODE",
+        "SELECT 1; SELECT 2",
+    ] {
+        assert!(
+            matches!(
+                validate_for_driver(sql, Driver::Mysql),
+                Err(Error::SqlRejected(_))
+            ),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn mysql_explain_uses_the_json_format() {
+    let validated = validate_for_driver("SELECT * FROM users;", Driver::Mysql).expect("read query");
+    assert_eq!(
+        validated.explain_sql(),
+        "EXPLAIN FORMAT=JSON SELECT * FROM users"
+    );
+}
+
+#[test]
+fn mysql_driver_name_is_parsed_and_unknown_drivers_stay_rejected() {
+    assert_eq!(Driver::parse("mysql").unwrap(), Driver::Mysql);
+    assert!(Driver::parse("mssql").is_err());
 }
