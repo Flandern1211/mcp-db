@@ -21,7 +21,7 @@ use crate::state::model::{
     RouteUpdate, Source, SourceStatus, TokenIdentity, TokenRecord, Tool,
 };
 
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 const GRANT_POLICY_CHANGED: &str = "GRANT_POLICY_CHANGED";
 const GRANT_REVOKED_EVENT: &str = "admin_grant_revoked";
 const GRANT_UPDATED_EVENT: &str = "admin_grant_updated";
@@ -272,6 +272,34 @@ CREATE INDEX IF NOT EXISTS admin_keys_active
   ON admin_keys(revoked_at);
 "#;
 
+/// Adds the MySQL driver to the sources CHECK. SQLite cannot alter a CHECK in
+/// place, so the table is rebuilt and foreign keys are revalidated before commit.
+const MIGRATION_7: &str = r#"
+CREATE TABLE sources_v7 (
+  id TEXT PRIMARY KEY,
+  driver TEXT NOT NULL CHECK (driver IN ('postgres', 'sqlite', 'mysql')),
+  environment TEXT NOT NULL CHECK (environment IN ('production', 'nonproduction')),
+  status TEXT NOT NULL CHECK (status IN ('active', 'archived')),
+  parent_source_id TEXT REFERENCES sources(id),
+  created_token_id TEXT REFERENCES tokens(id),
+  created_agent TEXT,
+  created_origin TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  archived_at INTEGER
+);
+INSERT INTO sources_v7
+  (id, driver, environment, status, parent_source_id, created_token_id,
+   created_agent, created_origin, created_at, updated_at, archived_at)
+SELECT
+  id, driver, environment, status, parent_source_id, created_token_id,
+  created_agent, created_origin, created_at, updated_at, archived_at
+FROM sources;
+DROP TABLE sources;
+ALTER TABLE sources_v7 RENAME TO sources;
+CREATE INDEX sources_status ON sources(status, environment);
+"#;
+
 pub struct Store {
     conn: Connection,
 }
@@ -396,6 +424,41 @@ impl Store {
                 [now_ms()],
             )?;
             transaction.commit()?;
+            version = 6;
+        }
+
+        let sources_sql: String = conn.query_row(
+            "SELECT COALESCE(
+               (SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'sources'),
+               '')",
+            [],
+            |row| row.get(0),
+        )?;
+        // MySQL was added after v6. Repair a state whose sources CHECK predates
+        // it, even if the recorded version is already current.
+        let needs_mysql_rebuild = !sources_sql.contains("'mysql'");
+        if version < 7 || needs_mysql_rebuild {
+            conn.execute_batch("PRAGMA foreign_keys = OFF")?;
+            let transaction = conn.transaction()?;
+            transaction.execute_batch(MIGRATION_7)?;
+            let violations: i64 = transaction.query_row(
+                "SELECT COUNT(*) FROM pragma_foreign_key_check",
+                [],
+                |row| row.get(0),
+            )?;
+            if violations > 0 {
+                return Err(Error::InvalidInput(
+                    "state migration would break foreign keys".to_string(),
+                ));
+            }
+            if version < 7 {
+                transaction.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (7, ?)",
+                    [now_ms()],
+                )?;
+            }
+            transaction.commit()?;
+            conn.execute_batch("PRAGMA foreign_keys = ON")?;
         }
 
         Ok(Self { conn })
@@ -871,6 +934,65 @@ impl Store {
         Ok(restored)
     }
 
+    /// Physically removes a source's control-plane records. The physical database
+    /// itself is never touched; audit and approval history have no foreign keys
+    /// to the source and are kept on purpose.
+    pub fn delete_source(&self, id: &str, actor: &str, now: i64) -> Result<Source> {
+        let transaction = self.conn.unchecked_transaction()?;
+        let source = self.get_source(id)?;
+        let pending_approvals: i64 = transaction.query_row(
+            "SELECT COUNT(*) FROM approval_requests
+              WHERE source_id = ? AND status IN ('pending', 'approved')",
+            [id],
+            |row| row.get(0),
+        )?;
+        if pending_approvals > 0 {
+            return Err(Error::Conflict(format!(
+                "这个数据源还有 {pending_approvals} 个待批或已批准请求，请先批准、拒绝或等待超时后再删除。"
+            )));
+        }
+        let children: i64 = transaction.query_row(
+            "SELECT COUNT(*) FROM sources WHERE parent_source_id = ?",
+            [id],
+            |row| row.get(0),
+        )?;
+        if children > 0 {
+            return Err(Error::Conflict(format!(
+                "这个数据源还有 {children} 个子数据源，请先删除子数据源。"
+            )));
+        }
+        // A source's own id is also the database name of the child it provisioned,
+        // so settled reservations can reference the deleted parent from both columns.
+        let unsettled: i64 = transaction.query_row(
+            "SELECT COUNT(*) FROM quota_reservations
+              WHERE status IN ('reserved', 'quarantined')
+                AND (parent_source_id = ? OR database_name = ?)",
+            params![id, id],
+            |row| row.get(0),
+        )?;
+        if unsettled > 0 {
+            return Err(Error::Conflict(format!(
+                "这个数据源还有 {unsettled} 条未结算的建库预留，请先在隔离预留里结算后再删除。"
+            )));
+        }
+        transaction.execute("DELETE FROM source_tool_routes WHERE source_id = ?", [id])?;
+        transaction.execute("DELETE FROM connection_profiles WHERE source_id = ?", [id])?;
+        transaction.execute("DELETE FROM tool_grants WHERE source_id = ?", [id])?;
+        // Settled reservations are removed too so provision_usage stops counting
+        // the deleted source as an active database.
+        transaction.execute(
+            "DELETE FROM quota_reservations WHERE parent_source_id = ? OR database_name = ?",
+            params![id, id],
+        )?;
+        transaction.execute("DELETE FROM sources WHERE id = ?", [id])?;
+        insert_audit(
+            &transaction,
+            &source_event(id, "deleted", actor, "SOURCE_DELETED", now),
+        )?;
+        transaction.commit()?;
+        Ok(source)
+    }
+
     pub fn create_profile(&self, profile: &NewProfile) -> Result<Profile> {
         let source = self.get_source(&profile.source_id)?;
         if source.status != SourceStatus::Active {
@@ -1076,6 +1198,17 @@ impl Store {
             .query_map([source_id], |row| row.get::<_, i64>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         ids.into_iter().map(|id| self.get_profile(id)).collect()
+    }
+
+    /// Number of profiles anywhere that still point at a credential reference.
+    /// Used before removing a managed credential so references shared with other
+    /// sources are never deleted.
+    pub fn count_profiles_with_credential(&self, credential_ref: &str) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM connection_profiles WHERE credential_ref = ?",
+            [credential_ref],
+            |row| row.get(0),
+        )?)
     }
 
     pub fn create_route(&self, route: &NewRoute) -> Result<Route> {
@@ -1305,6 +1438,13 @@ impl Store {
             return Err(Error::InvalidInput(
                 "cannot grant access to an archived source".to_string(),
             ));
+        }
+        if !grant.tool.supported_by(source.driver) {
+            return Err(Error::InvalidInput(format!(
+                "tool {} is not supported by {} sources",
+                grant.tool.as_str(),
+                source.driver.as_str()
+            )));
         }
         if grant.tool == Tool::ListSources {
             return Err(Error::InvalidInput(
@@ -2923,7 +3063,7 @@ fn source_event(
         route_version: None,
         request_digest: None,
         channel: None,
-        decision: if event == "restored" {
+        decision: if matches!(event, "restored" | "deleted") {
             "allowed"
         } else {
             "rejected"
@@ -3234,8 +3374,8 @@ mod migration_tests {
                 .expect("load legacy rows");
         }
 
-        let store = Store::open(&path).expect("upgrade to v6");
-        assert_eq!(store.schema_version().expect("version"), 6);
+        let store = Store::open(&path).expect("upgrade to v7");
+        assert_eq!(store.schema_version().expect("version"), 7);
         assert_eq!(
             store.get_source("legacy").expect("legacy source").driver,
             Driver::Postgres
@@ -3254,6 +3394,18 @@ mod migration_tests {
             })
             .expect("sqlite source after upgrade");
         assert_eq!(sqlite.driver, Driver::Sqlite);
+        let mysql = store
+            .create_source(&NewSource {
+                id: "mysql-main".to_string(),
+                driver: Driver::Mysql,
+                environment: Environment::NonProduction,
+                parent_source_id: None,
+                created_token_id: None,
+                created_agent: None,
+                created_origin: Some("test".to_string()),
+            })
+            .expect("mysql source after upgrade");
+        assert_eq!(mysql.driver, Driver::Mysql);
         store
             .create_grant(&NewGrant {
                 token_id: "tok-1".to_string(),
@@ -3265,7 +3417,7 @@ mod migration_tests {
         drop(store);
 
         let connection = Connection::open(&path).expect("inspect upgraded state");
-        for (table, expected) in [("approvals", 1), ("audit", 1), ("sources", 2)] {
+        for (table, expected) in [("approvals", 1), ("audit", 1), ("sources", 3)] {
             let count: i64 = connection
                 .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
                     row.get(0)
@@ -3316,7 +3468,7 @@ mod migration_tests {
         }
 
         let store = Store::open(&path).expect("repair v5");
-        assert_eq!(store.schema_version().expect("version"), 6);
+        assert_eq!(store.schema_version().expect("version"), 7);
         let sqlite = store
             .create_source(&NewSource {
                 id: "sqlite-main".to_string(),
@@ -3332,5 +3484,79 @@ mod migration_tests {
         store
             .create_admin_key("laptop", 1_000)
             .expect("admin keys preserved");
+    }
+
+    #[test]
+    fn t11_v6_state_gains_mysql_driver() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let path = dir.path().join("state.db");
+        {
+            let connection = Connection::open(&path).expect("create v6 state");
+            connection
+                .execute_batch(
+                    "CREATE TABLE schema_migrations (
+                       version INTEGER PRIMARY KEY,
+                       applied_at INTEGER NOT NULL
+                     );",
+                )
+                .expect("schema_migrations");
+            for migration in [MIGRATION_1, MIGRATION_2, MIGRATION_3, MIGRATION_4] {
+                connection
+                    .execute_batch(migration)
+                    .expect("apply legacy migration");
+            }
+            connection
+                .execute_batch(MIGRATION_5)
+                .expect("sources with sqlite");
+            connection
+                .execute_batch(MIGRATION_6)
+                .expect("admin_keys table");
+            connection
+                .execute_batch(
+                    "INSERT INTO sources
+                       (id, driver, environment, status, created_at, updated_at)
+                       VALUES ('pg', 'postgres', 'nonproduction', 'active', 1, 1),
+                              ('lite', 'sqlite', 'nonproduction', 'active', 1, 1);
+                     INSERT INTO schema_migrations (version, applied_at)
+                       VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6);",
+                )
+                .expect("seed v6 rows");
+        }
+
+        let store = Store::open(&path).expect("upgrade to v7");
+        assert_eq!(store.schema_version().expect("version"), 7);
+        assert_eq!(
+            store.get_source("pg").expect("postgres source").driver,
+            Driver::Postgres
+        );
+        assert_eq!(
+            store.get_source("lite").expect("sqlite source").driver,
+            Driver::Sqlite
+        );
+        let mysql = store
+            .create_source(&NewSource {
+                id: "mysql-main".to_string(),
+                driver: Driver::Mysql,
+                environment: Environment::NonProduction,
+                parent_source_id: None,
+                created_token_id: None,
+                created_agent: None,
+                created_origin: Some("test".to_string()),
+            })
+            .expect("mysql source after v6 upgrade");
+        assert_eq!(mysql.driver, Driver::Mysql);
+        drop(store);
+
+        let connection = Connection::open(&path).expect("inspect upgraded state");
+        let count: i64 = connection
+            .query_row("SELECT COUNT(*) FROM sources", [], |row| row.get(0))
+            .expect("source count");
+        assert_eq!(count, 3, "source rows changed");
+        let violations: i64 = connection
+            .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
+                row.get(0)
+            })
+            .expect("foreign key check");
+        assert_eq!(violations, 0, "foreign keys broken after migration");
     }
 }

@@ -130,7 +130,10 @@ pub fn admin_app(state: AdminState) -> Router {
         .route("/admin/api/session", get(session_info))
         .route("/admin/api/overview", get(overview))
         .route("/admin/api/sources", get(list_sources).post(create_source))
-        .route("/admin/api/sources/{id}", get(source_detail))
+        .route(
+            "/admin/api/sources/{id}",
+            get(source_detail).delete(delete_source),
+        )
         .route("/admin/api/sources/{id}/environment", post(set_environment))
         .route("/admin/api/sources/{id}/archive", post(archive))
         .route("/admin/api/sources/{id}/restore", post(restore))
@@ -521,6 +524,8 @@ async fn source_detail(
 struct CreateSourceBody {
     id: String,
     environment: String,
+    #[serde(default)]
+    driver: Option<String>,
 }
 
 async fn create_source(
@@ -535,10 +540,22 @@ async fn create_source(
         Ok(environment) => environment,
         Err(error) => return map_store_error(error),
     };
+    let driver = match body
+        .driver
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        None => crate::Driver::Postgres,
+        Some(value) => match crate::Driver::parse(value) {
+            Ok(driver) => driver,
+            Err(error) => return map_store_error(error),
+        },
+    };
     match store_call(&state, |store| {
         let source = store.create_source(&NewSource {
             id: body.id.trim().to_string(),
-            driver: crate::Driver::Postgres,
+            driver,
             environment,
             parent_source_id: None,
             created_token_id: None,
@@ -627,6 +644,75 @@ async fn restore(
         Ok(value) => json_response(StatusCode::OK, json!({ "source": value })),
         Err(response) => *response,
     }
+}
+
+async fn delete_source(
+    State(state): State<AdminState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(response) = write_guard(&state, &headers) {
+        return *response;
+    }
+    let (source, references) = match store_call(&state, |store| {
+        // Snapshot before the rows are gone; the response is rebuilt from it.
+        let references = store
+            .list_profiles(&id)?
+            .into_iter()
+            .map(|profile| profile.credential_ref)
+            .collect::<Vec<_>>();
+        let source = store.delete_source(&id, ADMIN_ACTOR, now_ms())?;
+        record_admin_event(
+            store,
+            "admin_source_deleted",
+            "source",
+            Some(&id),
+            None,
+            "deleted source control-plane records",
+        )?;
+        Ok((source, references))
+    }) {
+        Ok(result) => result,
+        Err(response) => return *response,
+    };
+    // Credential cleanup runs after the store commit: a failed cleanup must not
+    // roll back or fail the already-completed delete, so it degrades to warnings.
+    let mut warnings = Vec::new();
+    if let Some(sink) = state.credentials.as_ref() {
+        for reference in &references {
+            let in_use = match store_call(&state, |store| {
+                store.count_profiles_with_credential(reference)
+            }) {
+                Ok(count) => count,
+                Err(_) => {
+                    warnings.push(format!(
+                        "凭证引用 {reference} 的引用检查失败，请手动确认是否可以删除。"
+                    ));
+                    continue;
+                }
+            };
+            if in_use > 0 {
+                continue;
+            }
+            if let Err(error) = sink.remove(reference) {
+                warnings.push(format!(
+                    "托管凭证 {reference} 未能从凭证库删除：{error}；请检查凭证库后手动清理。"
+                ));
+            }
+        }
+    }
+    json_response(
+        StatusCode::OK,
+        json!({
+            "deleted": true,
+            "source": {
+                "id": source.id,
+                "driver": source.driver.as_str(),
+                "environment": source.environment.as_str(),
+            },
+            "warnings": warnings,
+        }),
+    )
 }
 
 #[derive(Deserialize)]
@@ -852,6 +938,8 @@ async fn delete_profile(
 #[derive(Deserialize)]
 struct TestConnectionBody {
     dsn: String,
+    #[serde(default)]
+    driver: Option<String>,
 }
 
 async fn test_connection(
@@ -866,7 +954,19 @@ async fn test_connection(
     if dsn.is_empty() {
         return error_response(StatusCode::BAD_REQUEST, "请输入数据库连接串");
     }
-    probe_connection(&state, dsn).await
+    let driver = match body
+        .driver
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        None => crate::Driver::Postgres,
+        Some(value) => match crate::Driver::parse(value) {
+            Ok(driver) => driver,
+            Err(error) => return map_store_error(error),
+        },
+    };
+    probe_connection(&state, driver, dsn).await
 }
 
 async fn test_profile(
@@ -877,12 +977,13 @@ async fn test_profile(
     let Some(_) = read_guard(&state, &headers) else {
         return error_response(StatusCode::UNAUTHORIZED, "请先登录管理台，再执行这个操作。");
     };
-    let credential_ref = match store_call(&state, |store| {
+    let (credential_ref, driver) = match store_call(&state, |store| {
         let profile = store.get_profile(profile_id)?;
         if profile.source_id != source_id {
             return Err(Error::NotFound(format!("profile {profile_id}")));
         }
-        Ok(profile.credential_ref)
+        let driver = store.get_source(&profile.source_id)?.driver;
+        Ok((profile.credential_ref, driver))
     }) {
         Ok(reference) => reference,
         Err(response) => return *response,
@@ -894,15 +995,15 @@ async fn test_profile(
         Ok(dsn) => dsn,
         Err(error) => return map_store_error(error),
     };
-    probe_connection(&state, &dsn).await
+    probe_connection(&state, driver, &dsn).await
 }
 
-async fn probe_connection(state: &AdminState, dsn: &str) -> Response {
+async fn probe_connection(state: &AdminState, driver: crate::Driver, dsn: &str) -> Response {
     let Some(tester) = state.tester.as_ref() else {
         return error_response(StatusCode::BAD_REQUEST, "连接测试器未配置");
     };
     let started = std::time::Instant::now();
-    match tester.test(dsn).await {
+    match tester.test(driver, dsn).await {
         Ok(info) => json_response(
             StatusCode::OK,
             json!({

@@ -22,7 +22,7 @@ agent 拿不到 DSN，也不能切换执行身份；生产数据源对 agent 只
 | --- | --- | --- |
 | PostgreSQL | 首版已支持 | 元数据、只读查询、数据写入、库内 DDL；建库走审批路径 |
 | SQLite | 已实现，未随首版发布 | 文件只读打开 + `query_only`；不支持建库 |
-| MySQL/MariaDB | 未支持 | 在状态层和执行层明确拒绝 |
+| MySQL/MariaDB | 已实现，未随首版发布 | `mysql://` URL；只读会话 + DML/DDL 探针；MySQL 8.4 已验证，MariaDB 待单独验证；不支持建库 |
 | SQL Server | 未支持 | 在状态层和执行层明确拒绝 |
 
 未支持的驱动不会退回通用 SQL，也不会被静默降级。
@@ -76,6 +76,14 @@ docker exec mcp-db mcp-db admin-login-token   # 5 分钟内有效，只能使用
 2. **添加工具路由**：为这个连接配置勾选它负责的工具，例如 `query_ro` 绑定 `list_tables`、`describe_table`、`query_sql`。
 
 查询用途请用数据库只读账号，写入用读写账号，建库用具备 `CREATEDB` 权限的管理账号。复用同一个 DSN 不会产生数据库级隔离。
+
+SQLite 与 MySQL/MariaDB 数据源目前通过 CLI 创建，之后同样在管理页添加连接配置与工具路由：
+
+```bash
+docker exec mcp-db mcp-db sources add <source-id> nonproduction mysql
+```
+
+MySQL 连接串使用 `mysql://user:password@host:3306/database`；query profile 必须带默认数据库，服务端会在连接后设置并验证只读会话。当前构建不启用数据库 TLS，带 TLS 要求的 DSN 会连接失败。
 
 ### 5. 签发令牌并授权
 
@@ -151,7 +159,7 @@ mcp-db                        # 启动 MCP 服务与管理面
 mcp-db --healthcheck          # 健康检查
 mcp-db admin-login-token      # 一次性登录令牌
 mcp-db admin-key create <label>
-mcp-db sources | sources add <id> <production|nonproduction> [postgres|sqlite]
+mcp-db sources | sources add <id> <production|nonproduction> [postgres|sqlite|mysql] | sources delete <id>
 mcp-db profiles <source> | profiles add <source> <name> <query|mutate|schema|provision> <credential_ref>
 mcp-db routes add <source> <tool> <profile_id> [direct|approval]
 mcp-db tokens issue <agent> | tokens revoke <token_id>
@@ -169,21 +177,22 @@ mcp-db archive-source <id> | restore-source <id>
 - 每个工具走固定连接配置，找不到可用映射就拒绝，不会自动升级身份。
 - 生产数据源禁止授予 `mutate_sql` 和 `execute_ddl`。
 - 应用层 SQL 分类不是最终边界：数据库原生最小权限、只读账号和只读会话才是兜底。
-- 归档只阻止访问并保留记录，不删除物理数据库。
+- 归档只阻止访问并保留记录，不删除物理数据库；删除只清控制面记录（管理台删除时一并清理无其他引用的托管凭证），物理数据库仍由人经数据库运维流程删除。
 
 ## 已知限制
 
 - 不承诺"写不出灾难"：业务语义错误的合法写入（例如 `UPDATE users SET vip = 1`）不会被拦截。
 - 不支持多管理员、团队/租户、列级授权、数据脱敏或跨驱动统一配额。
-- SQLite 已实现但未随首版发布；MySQL/MariaDB 与 SQL Server 未支持。
+- SQLite 与 MySQL/MariaDB 已实现但未随首版发布；MySQL 8.4 已完成真实边界验证，MariaDB 共用同一协议适配器但尚未单独验证；SQL Server 未支持。
 - 建库结果未知或部分成功时保留隔离预留，需要管理员人工核对，不自动清理。
 
 ## 开发
 
 ```bash
-bash scripts/verify.sh fast     # fmt + clippy + 143 项常规测试（固定 Rust 1.89 容器）
+bash scripts/verify.sh fast     # fmt + clippy + 167 项常规测试（固定 Rust 1.89 容器）
 bash scripts/verify.sh full     # 追加 release 构建与 docker build
 bash scripts/verify.sh real     # 临时 PostgreSQL 上的真实集成测试
+bash scripts/mysqltest.sh       # 一次性 MySQL 容器上的真实集成测试
 bash scripts/closeout.sh        # 只读收口检查
 node --test tests/*.test.cjs    # 管理台前端回归
 ```
