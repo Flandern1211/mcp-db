@@ -17,6 +17,8 @@ pub struct DriverExecutors {
     postgres_metadata: Arc<dyn MetadataProvider>,
     sqlite_executor: Arc<dyn SqlExecutor>,
     sqlite_metadata: Arc<dyn MetadataProvider>,
+    mysql_executor: Arc<dyn SqlExecutor>,
+    mysql_metadata: Arc<dyn MetadataProvider>,
 }
 
 impl DriverExecutors {
@@ -26,6 +28,8 @@ impl DriverExecutors {
         postgres_metadata: Arc<dyn MetadataProvider>,
         sqlite_executor: Arc<dyn SqlExecutor>,
         sqlite_metadata: Arc<dyn MetadataProvider>,
+        mysql_executor: Arc<dyn SqlExecutor>,
+        mysql_metadata: Arc<dyn MetadataProvider>,
     ) -> Self {
         Self {
             store,
@@ -33,6 +37,8 @@ impl DriverExecutors {
             postgres_metadata,
             sqlite_executor,
             sqlite_metadata,
+            mysql_executor,
+            mysql_metadata,
         }
     }
 
@@ -45,6 +51,7 @@ impl DriverExecutors {
         match self.driver(profile)? {
             Driver::Postgres => Ok(&self.postgres_executor),
             Driver::Sqlite => Ok(&self.sqlite_executor),
+            Driver::Mysql => Ok(&self.mysql_executor),
         }
     }
 
@@ -52,6 +59,7 @@ impl DriverExecutors {
         match self.driver(profile)? {
             Driver::Postgres => Ok(&self.postgres_metadata),
             Driver::Sqlite => Ok(&self.sqlite_metadata),
+            Driver::Mysql => Ok(&self.mysql_metadata),
         }
     }
 }

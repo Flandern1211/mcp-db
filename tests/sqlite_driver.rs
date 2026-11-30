@@ -373,7 +373,7 @@ fn sqlite_source_and_driver_survive_restart_and_discovery() {
     let dir = TempDir::new().expect("temp dir");
     let path = dir.path().join("state.db");
     let store = Store::open(&path).expect("open state");
-    assert_eq!(store.schema_version().unwrap(), 6);
+    assert_eq!(store.schema_version().unwrap(), 7);
 
     let issued = store.create_token("agent-sqlite").expect("token");
     let source = store
@@ -408,10 +408,7 @@ fn sqlite_source_and_driver_survive_restart_and_discovery() {
         store.get_source("sqlite-main").unwrap().driver,
         Driver::Sqlite
     );
-    assert!(matches!(
-        Driver::parse("mysql"),
-        Err(Error::InvalidInput(_))
-    ));
+    assert_eq!(Driver::parse("mysql").unwrap(), Driver::Mysql);
     assert!(matches!(
         Driver::parse("mssql"),
         Err(Error::InvalidInput(_))

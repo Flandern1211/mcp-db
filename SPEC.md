@@ -1,7 +1,7 @@
 # mcp-db 规格
 
 - 状态：当前基线
-- 更新时间：2026-11-18
+- 更新时间：2026-11-30
 - 产品意图、目标用户、场景与成功指标：[docs/PRD.md](docs/PRD.md)
 - 变更记录：[CHANGELOG.md](CHANGELOG.md)
 - 实现状态：以 [TASK.md](TASK.md) 为准；本文件中的目标能力不等于已经实现
@@ -17,7 +17,7 @@ mcp-db 是一个多 SQL 数据源的 HTTP MCP 服务，可在任何能够访问�
 - 管理面访问边界：默认仅限宿主回环（`127.0.0.1:8788`），并要求 CLI 生成的登录凭证（一次性令牌或永久管理员密钥）；agent token 不能访问管理面。可选启用公网 HTTPS 入口：由受信反向代理（如 Caddy）终止 TLS 后转发到仅回环发布的管理端口；启用前必须同时具备有效 TLS、代理层传递真实 scheme/host、应用按代理信息校验 Origin 与发放 Secure cookie，不能裸露管理接口。
 - 实现约定：管理监听默认 `127.0.0.1:8788`（`MCPDB_ADMIN_ADDR`），MCP 监听不变；容器内绑定 `0.0.0.0:8788` 时必须用 `-p 127.0.0.1:8788:8788` 发布，不能用 `-p 8788:8788` 暴露到非回环地址。一次性登录令牌有效期 5 分钟、只能消费一次；管理员密钥永不过期但可随时吊销，`last_used_at` 记录最近使用。两类凭证服务端都只存其 SHA-256 hash，明文仅 CLI 输出一次；admin 会话保存在进程内，1 小时过期，重启即失效。`mcpdb_admin` cookie 设 HttpOnly、SameSite=Strict、Path=/admin；HTTPS 下（由代理头判定）必须加 Secure。admin 请求校验 Host：直接访问时必须是回环地址，经受信代理时使用代理传递的原始 host；Origin 存在且非 `null` 时必须与请求 scheme、host、port 严格同源，跨端口拒绝；`null` 不获得同源信任，登录 POST 需要页面发放的随机 CSRF challenge，后续写请求需要会话绑定 CSRF，未持有对应 challenge 的 `null` 请求拒绝。
 - 管理页是内嵌静态中文 SPA（概览 / 访问令牌 / 待批请求 / 审计日志 / 数据源），由 admin listener 同源提供，不使用 CDN、外部字体或前端框架；数据经 `/admin/api/*` JSON 接口读写。所有 admin 响应设置 no-store、nosniff、no-referrer 和 `default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'` 的 CSP，不使用内联脚本。令牌明文只在签发响应返回一次；管理页可录入数据库连接串（DSN），服务端立即加密写入凭证库并只保存内部引用，页面不回显 DSN。
-- 首版正式发布范围只覆盖 PostgreSQL 普通能力；SQLite 是 T-11 的首个增量驱动，已实现并完成本地真实文件边界验证，尚未随首版发布。MySQL/MariaDB、SQL Server 按后续阶段扩展。未支持的驱动必须明确拒绝，不能退回通用 SQL。生产 source 的普通 SQL 只读。
+- 首版正式发布范围只覆盖 PostgreSQL 普通能力；SQLite 与 MySQL/MariaDB 是 T-11 的增量驱动，已实现并完成本地真实边界验证（MySQL 8.4 已验证；MariaDB 共用协议适配器但尚未单独验证），尚未随首版发布。SQL Server 按后续阶段扩展。未支持的驱动必须明确拒绝，不能退回通用 SQL。生产 source 的普通 SQL 只读。
 - source 代表一个具体数据库，并配置一组连接 profiles。profiles 数量不固定为两个，可有多个最小权限连接；tool 通过服务端映射选取适用 profile，agent 不得指定 DSN 或切换执行身份。
 - agent 使用管理面签发的 Bearer token；明文只在签发时返回一次，服务端只保存哈希和识别信息。
 - token 创建时按 **source → tool 集合** 授权。不再维护独立的全局 tool 白名单与 source 模式，也不再使用 `readonly/readwrite/approval` 作为运行时权限枚举。
@@ -49,7 +49,7 @@ mcp-db 是一个多 SQL 数据源的 HTTP MCP 服务，可在任何能够访问�
 | --- | --- | --- | --- | --- | --- |
 | PostgreSQL | 首版已支持 | 支持 | 支持，原生只读会话与账号边界 | 支持 | 支持，仅 provision 审批路径 |
 | SQLite | T-11 增量已实现，未发布 | 支持，schema 统一 `main` | 支持，文件只读打开加 `query_only` | 支持，mutate/schema profile | 不支持，`create_database` 明确失败 |
-| MySQL/MariaDB | 未支持 | 拒绝 | 拒绝 | 拒绝 | 不支持 |
+| MySQL/MariaDB | T-11 增量已实现（MySQL 8.4 已验证，MariaDB 待验证），未发布 | 支持 | 支持，原生只读会话与账号边界 | 支持 | 不支持，`create_database` 明确失败 |
 | SQL Server | 未支持 | 拒绝 | 拒绝 | 拒绝 | 不支持 |
 
 ## 2. 部署与运行生命周期
@@ -76,7 +76,7 @@ mcp-db 是一个多 SQL 数据源的 HTTP MCP 服务，可在任何能够访问�
 
 ### 3.2 Connection profiles
 
-每个 source 可配置任意数量的命名 profiles；每个 profile 有用途类别、凭证引用、连接限制和启用状态。数量不限于两个，同类别可有多个 profile。每个 tool 绑定一个明确 profile；找不到可用映射时拒绝，不能自动升级到权限更大的身份。PostgreSQL 是首版发布基线；SQLite 在 T-11 完成 query profile 负向文件边界验证后启用；MySQL/MariaDB、SQL Server 在对应扩展任务完成前不得启用。
+每个 source 可配置任意数量的命名 profiles；每个 profile 有用途类别、凭证引用、连接限制和启用状态。数量不限于两个，同类别可有多个 profile。每个 tool 绑定一个明确 profile；找不到可用映射时拒绝，不能自动升级到权限更大的身份。PostgreSQL 是首版发布基线；SQLite 与 MySQL 在 T-11 完成对应只读负向验证后启用（MySQL 8.4 已验证，MariaDB 共用协议适配器但尚未单独验证），尚未随首版发布；SQL Server 在对应扩展任务完成前不得启用。
 
 | 用途类别 | 用途 | 典型 tool |
 | --- | --- | --- |
@@ -109,6 +109,15 @@ profile 和 tool 路由都支持管理页创建、修改和删除。profile 的�
 - 每次调用先经 profile 连接额度准入，调用结束关闭连接；连接上限和默认值与 PostgreSQL 相同。语句超时用 SQLite progress handler 按 deadline 中断并映射为资源限制；`max_rows` 的 `rowCount`/`returnedRows`/`truncated` 语义与 PostgreSQL 一致。
 - 元数据只读打开，表和视图来自 `sqlite_master`（排除 `sqlite_*`），列、主键、索引和关系来自 `pragma_*` 表函数，schema 统一为 `main`。explain 只接受生成的 `EXPLAIN QUERY PLAN`。
 
+### 3.2.3 MySQL/MariaDB 资源与只读机制
+
+- source 的 `driver` 为 `mysql`；MariaDB 通过同一 MySQL 协议适配器连接，不另设驱动值。profile 的 `credential_ref` 解析结果必须是 `mysql://user:password@host:port/database` 形式的 URL；本构建不启用数据库 TLS，带 TLS 要求的 DSN 连接失败，不降级为明文继续。
+- query profile 建立连接后执行 `SET SESSION TRANSACTION READ ONLY`，读取 `@@session.transaction_read_only`（MariaDB 回退 `@@session.tx_read_only`）必须为 1；随后在 `START TRANSACTION READ ONLY` 内对现有基表执行零行 DML、对默认数据库执行 `CREATE TABLE` 探针，只有 MySQL 返回只读或权限错误才放行。query profile 必须带默认数据库，否则拒绝启用。
+- 查询与 explain 每次都在显式 `START TRANSACTION READ ONLY` 内执行，结束回滚；连接关闭即结束事务。mutate 与 schema profile 使用读写连接，不设置只读会话。
+- 每次调用先经 profile 连接额度准入，调用结束关闭连接；连接上限和默认值与 PostgreSQL 相同。语句超时用客户端 deadline 中断并关闭连接，映射为资源限制；已发出写入超时保守记为未知。`max_rows` 的 `rowCount`/`returnedRows`/`truncated` 语义与 PostgreSQL 一致。
+- 元数据来自 `information_schema` 的 tables/columns/key_column_usage/statistics，schema 默认为当前数据库；explain 只接受服务端生成的 `EXPLAIN FORMAT=JSON`，不接受原始 `EXPLAIN` 或执行型变体。
+- MySQL/MariaDB 不提供 `create_database`：审批前和执行路径都明确失败；provision profile 仍不能进入普通 SQL 与元数据路径。
+
 ### 3.3 调用判定与审批
 
 1. 认证 token，确认未撤销；
@@ -136,13 +145,13 @@ profile 和 tool 路由都支持管理页创建、修改和删除。profile 的�
 
 单条 SQL 按方言解析，未知、多语句、解析失败或不能确认间接效果一律拒绝，不能退回关键词猜测。SQL 解析承担 tool 范围与审批策略边界，数据库最小权限承担执行身份的最终能力边界。
 
-SQLite 使用独立方言解析，不接受 PostgreSQL 解析结果。下列语句即使语法可解析也在外部执行前拒绝：多语句、`ATTACH`/`DETACH`、`PRAGMA`、`VACUUM`、`REINDEX`、`ANALYZE`、`load_extension`、触发器、虚拟表，以及 SQLite 不支持的 `TRUNCATE`。query、mutate、库内 DDL 的类别边界与 PostgreSQL 相同；`EXPLAIN QUERY PLAN` 只由服务端基于已验证查询生成，原始 `EXPLAIN` 输入不接受。MySQL/MariaDB 与 SQL Server 的方言和工具范围仍未实现。
+SQLite 使用独立方言解析，不接受 PostgreSQL 解析结果。下列语句即使语法可解析也在外部执行前拒绝：多语句、`ATTACH`/`DETACH`、`PRAGMA`、`VACUUM`、`REINDEX`、`ANALYZE`、`load_extension`、触发器、虚拟表，以及 SQLite 不支持的 `TRUNCATE`。query、mutate、库内 DDL 的类别边界与 PostgreSQL 相同；`EXPLAIN QUERY PLAN` 只由服务端基于已验证查询生成，原始 `EXPLAIN` 输入不接受。MySQL/MariaDB 使用 MySQL 方言解析：多语句、`USE`、`SET`、`LOAD DATA`、`RENAME TABLE`、`CALL/EXECUTE`、触发器、存储过程、事件、`CREATE/DROP DATABASE|SCHEMA`、`GRANT/REVOKE`、账号与角色管理、`SELECT ... INTO OUTFILE/DUMPFILE` 在外部执行前拒绝；`CREATE/DROP TABLE|INDEX|VIEW`、`ALTER TABLE`、`TRUNCATE` 与 PostgreSQL 分类一致；explain 只由服务端生成 `EXPLAIN FORMAT=JSON`。SQL Server 的方言和工具范围仍未实现。
 
 `explain_query` 仅允许只读查询的非执行型计划，不接受 `ANALYZE` 等实际执行变体或写语句。不能用执行计划入口绕过 `query_sql`/`mutate_sql` grants。`WHERE` 存在不代表影响小，例如 `WHERE 1=1` 仍可改全表，普通写入不能因此宣称安全。
 
 ### 3.5 Agent 建库
 
-- 不额外引入 server 实体。source 兼任同一数据库服务的建库入口，必须存在启用的 provision profile 映射，且 token 在该 source 上获授 `create_database`。
+- 不额外引入 server 实体。source 兼任同一数据库服务的建库入口，必须存在启用的 provision profile 映射，且 token 在该 source 上获授 `create_database`。首版只有 PostgreSQL source 提供该能力；SQLite 与 MySQL/MariaDB source 在创建 grant、审批前和执行路径都明确失败。
 - 不再有独立建库开关。缺少 provision 映射/凭证或 tool grant 时，在审批前拒绝；有资格也必须每次经过 admin 审批。
 - agent 只提供用途等受限参数；实际名称、主机、凭证、环境和新 source 配置由服务端生成或 admin 预设，不能由 agent 注入任意 DSN 或服务器参数。
 - 审批展示创建目标、数据库名称、环境、所用 profile 身份摘要，以及将授予创建 token 的新 source tools，全部绑定批准摘要。
@@ -250,7 +259,7 @@ SQLite 使用独立方言解析，不接受 PostgreSQL 解析结果。下列语�
 
 | 表/概念 | 语义 |
 | --- | --- |
-| `sources` | driver（`postgres`、`sqlite`；MySQL/MariaDB 与 SQL Server 未支持）、environment、active/archived 状态、父 source、创建 token/agent、创建来源、限制、时间戳 |
+| `sources` | driver（`postgres`、`sqlite`、`mysql`；SQL Server 未支持）、environment、active/archived 状态、父 source、创建 token/agent、创建来源、限制、时间戳 |
 | `connection_profiles` | source、命名 profile、用途、凭证引用、连接限制、启用状态与版本；无固定两个的数量约束 |
 | `source_tool_routes` | source、tool、profile、最低审批策略、版本；高危/建库强制规则不可下调 |
 | `tokens` | agent、hash、状态、创建与撤销时间；不再有全局 tool 白名单 |
@@ -281,7 +290,7 @@ SQLite 使用独立方言解析，不接受 PostgreSQL 解析结果。下列语�
 
 | 事项 | 必须确定的内容 | 时点 |
 | --- | --- | --- |
-| 驱动与 SQL 解析 | PostgreSQL 首版范围已确定；SQLite 增量方言、文件只读与连接限制已由 T-11 定义；MySQL/MariaDB、SQL Server 在扩展任务前不得启用 | 对应实现任务拆分前 |
+| 驱动与 SQL 解析 | PostgreSQL 首版范围已确定；SQLite 增量方言、文件只读与连接限制已由 T-11 定义；MySQL/MariaDB 的方言、只读会话与账号边界已由 T-11 增量定义，未发布；SQL Server 在扩展任务前不得启用 | 对应实现任务拆分前 |
 | 迁移与会话刷新 | Bun/TypeScript v1 TOML + 状态库的 journal/cutover/恢复、旧敏感配置隔离、固定 grants/策略转换、旧 binary 与 tool 退役、新 source 发现机制 | 权限实现前 |
 | 配额和限流配置 | profile 池大小/超时、token 普通请求速率的默认值、重启恢复和未知状态核对 | 限制实现前 |
 | 建库失败与凭证 | PostgreSQL 建库/账号配置补偿、凭证安全存储、admin 人工处置入口 | 建库实现前 |

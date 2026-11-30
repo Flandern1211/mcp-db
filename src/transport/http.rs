@@ -44,7 +44,7 @@ pub async fn run(
         config.approval_execution_ttl_ms,
         credentials,
         resolver,
-        Some(Arc::new(crate::connection_test::PostgresConnectionTester)),
+        Some(Arc::new(crate::connection_test::DriverConnectionTester)),
     );
     let server = axum::serve(
         listener,

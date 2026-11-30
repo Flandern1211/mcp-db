@@ -1,5 +1,5 @@
 use sqlparser::ast::{ObjectType, Query, SetExpr, Statement};
-use sqlparser::dialect::{PostgreSqlDialect, SQLiteDialect};
+use sqlparser::dialect::{MySqlDialect, PostgreSqlDialect, SQLiteDialect};
 use sqlparser::parser::Parser;
 
 use crate::error::{Error, Result};
@@ -35,6 +35,7 @@ impl ValidatedSql {
         match self.driver {
             Driver::Postgres => format!("EXPLAIN (FORMAT JSON) {}", self.sql),
             Driver::Sqlite => format!("EXPLAIN QUERY PLAN {}", self.sql),
+            Driver::Mysql => format!("EXPLAIN FORMAT=JSON {}", self.sql),
         }
     }
 }
@@ -57,6 +58,7 @@ pub fn validate_for_driver(sql: &str, driver: Driver) -> Result<ValidatedSql> {
     let statements = match driver {
         Driver::Postgres => Parser::parse_sql(&PostgreSqlDialect {}, sql),
         Driver::Sqlite => Parser::parse_sql(&SQLiteDialect {}, sql),
+        Driver::Mysql => Parser::parse_sql(&MySqlDialect {}, sql),
     }
     .map_err(|error| Error::SqlRejected(format!("parse failed: {error}")))?;
     if statements.len() != 1 {

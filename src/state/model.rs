@@ -4,6 +4,10 @@ use crate::error::{Error, Result};
 pub enum Driver {
     Postgres,
     Sqlite,
+    /// MySQL 8.x and MariaDB over the MySQL wire protocol. MariaDB is not a
+    /// separate driver value: its compatibility differences are handled by the
+    /// MySQL adapter's fail-closed checks.
+    Mysql,
 }
 
 impl Driver {
@@ -11,6 +15,7 @@ impl Driver {
         match self {
             Self::Postgres => "postgres",
             Self::Sqlite => "sqlite",
+            Self::Mysql => "mysql",
         }
     }
 
@@ -18,6 +23,7 @@ impl Driver {
         match value {
             "postgres" => Ok(Self::Postgres),
             "sqlite" => Ok(Self::Sqlite),
+            "mysql" => Ok(Self::Mysql),
             _ => Err(Error::InvalidInput(format!("unsupported driver: {value}"))),
         }
     }
