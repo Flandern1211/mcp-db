@@ -82,7 +82,7 @@ MySQL 只读边界证据：query profile 每次新建连接后执行 `SET SESSIO
 ## 5. 交付
 
 - 提交与 `TASK.md`：SQLite 增量 `6aa69f6`，合入 `bfc1b38`；MySQL/MariaDB 增量提交 `3158c9e`，任务分支 `feat/zcode/t-11-additional-drivers`，未推送/未合并。T-11 保持进行中：SQL Server 未实现，MariaDB 尚未单独验证。
-- 独立复跑：`MCPDB_STEP_TIMEOUT=1800s MCPDB_GROUP_TIMEOUT=3600s bash scripts/verify.sh fast` → fmt 通过、clippy 0 warnings、167 passed / 15 ignored / 0 failed（562s）；`MCPDB_TEST_TIMEOUT=1200 bash scripts/mysqltest.sh` → 4 passed / 0 failed / 0 ignored。MariaDB 运行因 Docker Hub 镜像拉取超时未执行。
+- 独立复跑：`MCPDB_STEP_TIMEOUT=1800s MCPDB_GROUP_TIMEOUT=3600s bash scripts/verify.sh fast` → fmt 通过、clippy 0 warnings、167 passed / 15 ignored / 0 failed（562s）；`MCPDB_TEST_TIMEOUT=1200 bash scripts/mysqltest.sh` → 4 passed / 0 failed / 0 ignored。CLI 帮助补充 `mysql` 后，`cargo test --locked --bin mcp-db` → 5 passed。MariaDB 运行因 Docker Hub 镜像拉取超时未执行。
 - 外部写调用数：真实集成只写入一次性 Docker 容器内的测试库；未触碰用户本机 MySQL 84 服务或其他外部数据。已接受风险：无。
 - 用户验收：未执行。真实 MySQL 证据由实现者执行；按 AGENTS 9.12 需用户或独立会话复跑确认。
 
