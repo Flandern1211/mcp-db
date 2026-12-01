@@ -2,6 +2,8 @@
 
 本文是 mcp-db 生产部署的操作手册：GitHub Actions 检查并冒烟测试镜像，`main` 推送后发布不可变摘要并部署到 Linux 主机。产品边界见 [SPEC.md](../SPEC.md)，工程约定见 [project-conventions.md](../project-conventions.md)。
 
+交付流程（2026-12-01 定）：任务分支开 PR 进 `develop`；`develop` 只经 PR 合入，不维护常开的 develop→main PR。发版时新建 release PR（develop→main），本流水线在 PR 上跑 `verify` 作为合并门禁，合并进 `main` 后 `publish`/`deploy` 按摘要发布。
+
 仓库和文档不保存任何真实主机地址、账号、密钥或指纹；下文用 `<host>`、`<user>`、`/path/to/mcp-db` 表示由管理员自行填写的值。
 
 ## 1. 流水线

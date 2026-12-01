@@ -1,5 +1,9 @@
 # 变更记录
 
+## 2026-12-01
+
+- 交付流程改为「一任务一 PR」（治理基线修订）：任务分支与治理分支推送远端后开 PR 进集成分支 `develop`，`develop` 只经 PR 合入，不再本地合并后直推；同一 head→base 已有开启 PR 时不得沿用承载另一个任务。`main` 不再维护常开的 develop→main PR，发版时新建 release PR，CI 全绿并经 owner 授权后合并、打标签，PR 一律用 merge commit 保留任务边界。背景：2026-11-30 T-11 因 develop→main 常开 PR #12 而被迫沿用旧 PR，两个任务混入同一合并。细则见 `project-conventions.md` 第 6 节。
+
 ## 2026-11-30
 
 - T-11 新增 MySQL/MariaDB 驱动增量（未随首版发布）：`driver=mysql` 的 source 支持元数据、只读查询、数据写入、库内 DDL 与 `EXPLAIN FORMAT=JSON`。query profile 连接后强制 `SET SESSION TRANSACTION READ ONLY` 并校验会话状态，在只读事务内直测零行 DML 与 `CREATE TABLE` 探针后才放行；查询和 explain 每次都在 `START TRANSACTION READ ONLY` 内执行。MySQL 方言拒绝 `USE`、`SET`、`LOAD DATA`、`RENAME TABLE`、`CALL/EXECUTE`、触发器/存储过程/事件、数据库级 `CREATE/DROP`、账号与权限管理及 `SELECT ... INTO OUTFILE/DUMPFILE`；`create_database` 对 MySQL source 明确失败。状态库升级到 v7，重建 `sources` 的 driver CHECK 以接受 `mysql`。管理 API 的建源与连接测试支持可选 `driver` 字段（Web 页面仍固定 PostgreSQL）。新增 `scripts/mysqltest.sh` 真实集成入口；MySQL 8.4 已完成 4 项真实边界测试，MariaDB 共用同一适配器但本轮因镜像拉取网络失败尚未单独验证。
